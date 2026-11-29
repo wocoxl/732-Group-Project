@@ -1,6 +1,7 @@
-"""Monthly and seasonal reliability summaries from clean_flights.py Parquet."""
+"""Monthly and seasonal route, airport, and airline reliability summaries."""
 
 import argparse
+from urllib.parse import urlsplit
 
 from pyspark import StorageLevel
 from pyspark.sql import SparkSession, Window, functions as F
@@ -33,14 +34,12 @@ def summarize(flights, period, min_flights=100):
         raise ValueError("period must be monthly or seasonal")
     period_keys = ["year", "month"] if period == "monthly" else ["season_year", "season"]
 
-    # Each input flight contributes once to each relevant entity type.
+    # Airport reliability is measured at departure.
     arrival = F.col("ArrDelayMinutes")
     departure = F.col("DepDelayMinutes")
     entities = F.array(
         F.struct(F.lit("departure_airport").alias("entity_type"),
                  F.col("Origin").alias("entity_id"), departure.alias("delay")),
-        F.struct(F.lit("arrival_airport").alias("entity_type"),
-                 F.col("Dest").alias("entity_id"), arrival.alias("delay")),
         F.struct(F.lit("route").alias("entity_type"),
                  F.when(F.col("Origin").isNotNull() & F.col("Dest").isNotNull(),
                         F.concat_ws("-", "Origin", "Dest")).alias("entity_id"),
@@ -101,32 +100,70 @@ def summarize(flights, period, min_flights=100):
     )
     return result.join(ranks, period_keys + ["entity_type", "entity_id"], "left")
 
+def s3a_path(path):
+    return "s3a://" + path[len("s3://"):] if path.startswith("s3://") else path
+
+
+def sort_by_rank(summary):
+    return summary.orderBy(
+        F.col("reliability_rank").asc_nulls_last(),
+        *[key for key in ("year", "month", "season_year", "season") if key in summary.columns],
+        "entity_id",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="Cleaned Parquet root (local or S3)")
     parser.add_argument("--output", required=True, help="Output root (local or S3)")
+    parser.add_argument("--s3-output", help="Also write to this S3 root (s3a://bucket/prefix)")
     parser.add_argument("--min-flights", type=int, default=100)
     parser.add_argument("--format", choices=["parquet", "csv"], default="parquet")
     parser.add_argument("--mode", choices=["errorifexists", "overwrite"], default="errorifexists")
     args = parser.parse_args()
     if args.min_flights < 1:
         parser.error("--min-flights must be positive")
-    #anon s3 access
-    spark = (
-    SparkSession.builder
-    .appName("Flight-Reliability")
-    .config(
-        "spark.hadoop.fs.s3a.aws.credentials.provider",
-        "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider"
-    )
-    .getOrCreate()
-)
+    input_path = s3a_path(args.input)
+    outputs = [s3a_path(args.output).rstrip("/")]
+    if args.s3_output:
+        s3_output = s3a_path(args.s3_output)
+        if not s3_output.startswith("s3a://") or not urlsplit(s3_output).netloc:
+            parser.error("--s3-output must be an S3 URI with a bucket name")
+        if outputs[0].startswith("s3a://"):
+            parser.error("--output must be local when using --s3-output")
+        outputs.append(s3_output.rstrip("/"))
+
+    builder = SparkSession.builder.appName("Flight-Reliability")
+    output_buckets = {
+        urlsplit(path).netloc for path in outputs if path.startswith("s3a://")
+    }
+    if input_path.startswith("s3a://"):
+        input_bucket = urlsplit(input_path).netloc
+        if input_bucket not in output_buckets:
+            builder.config(
+                f"spark.hadoop.fs.s3a.bucket.{input_bucket}.aws.credentials.provider",
+                "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider",
+            )
+    spark = builder.getOrCreate()
     try:
-        flights = prepare(spark.read.parquet(args.input)).persist(StorageLevel.MEMORY_AND_DISK)
+        flights = prepare(spark.read.parquet(input_path)).persist(StorageLevel.MEMORY_AND_DISK)
+        tables = {
+            "route": "route",
+            "airport": "departure_airport",
+            "airline": "airline",
+        }
         for period in ("monthly", "seasonal"):
-            result = summarize(flights, period, args.min_flights)
-            writer = result.write.mode(args.mode).option("header", True)
-            writer.format(args.format).save(args.output.rstrip("/") + "/" + period)
+            summaries = summarize(flights, period, args.min_flights).persist(
+                StorageLevel.MEMORY_AND_DISK
+            )
+            try:
+                for table, entity_type in tables.items():
+                    result = sort_by_rank(summaries.filter(F.col("entity_type") == entity_type))
+                    for output in outputs:
+                        writer = result.write.mode(args.mode).option("header", True)
+                        writer.format(args.format).save(f"{output}/{period}/{table}")
+            finally:
+                summaries.unpersist()
         flights.unpersist()
     finally:
         spark.stop()
