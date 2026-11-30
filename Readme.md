@@ -300,37 +300,6 @@ https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py
 
 Weather data will be processed separately and joined with the flight dataset using airport and time information.
 
-## Current Status
-
-The flight cleaning pipeline has been implemented.
-
-Completed code components include:
-
-- BTS CSV extraction
-- Column normalization
-- Missing-value handling
-- Data type conversion
-- Preservation of flight records
-- Flight status indicators
-- Delay-related features
-- Route and date features
-- Hive-style Parquet output
-- Local and S3-compatible output paths
-
-Python syntax and required input columns have been checked.
-
-A complete end-to-end PySpark execution and Parquet output validation have not yet been confirmed.
-
-## Next Steps
-
-1. Run and validate the flight ETL pipeline using PySpark.
-2. Store raw and cleaned datasets in Amazon S3.
-3. Clean and integrate airport weather data.
-4. Implement delay propagation analysis.
-5. Develop airport, airline, and route reliability rankings.
-6. Investigate flight delay factors.
-7. Develop interactive visualizations and predictive models.
-8. Complete the final project report, video demonstration, and AI usage report.
 
 ## Conclusion
 
