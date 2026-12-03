@@ -8,11 +8,27 @@ from clean_flights import (
     DOUBLE_FIELDS, FLAG_FIELDS, INTEGER_FIELDS, REQUIRED_FIELDS,
     normalize_strings, quoted, standardize_headers,
 )
-from flight_reliability import s3a_path
+
+
+def s3a_path(path):
+    return "s3a://" + path[len("s3://"):] if path.startswith("s3://") else path
+
+def try_cast(name, data_type):
+    return F.expr(f"try_cast(`{name}` AS {data_type})")
+
+
+def clock_minutes(column):
+    """hhmm local clock (e.g. 1305) -> minutes after midnight; 2400 -> 1440; invalid -> NULL."""
+    clock = F.col(column)
+    hours, minutes = F.floor(clock / 100), clock % 100
+    return F.when(
+        clock.between(0, 2359) & minutes.between(0, 59), hours * 60 + minutes
+    ).when(clock == 2400, 1440)
 
 
 def transform(raw):
     raw = standardize_headers(raw)
+    raw = raw.drop(*[c for c in raw.columns if c.startswith("_c") and c[2:].isdigit()])
     missing = sorted(set(REQUIRED_FIELDS) - set(raw.columns))
     if missing:
         raise ValueError("Missing BTS columns: " + ", ".join(missing))
@@ -20,28 +36,27 @@ def transform(raw):
     types = dict.fromkeys(INTEGER_FIELDS, "int")
     types.update(dict.fromkeys(DOUBLE_FIELDS + FLAG_FIELDS, "double"))
     df = normalize_strings(raw).select(*[
-        (quoted(name).try_cast(types[name]) if name in types else quoted(name)).alias(
+        (try_cast(name, types[name]) if name in types else quoted(name)).alias(   # FIX 1
             {"Year": "bts_year", "Month": "bts_month"}.get(name, name)
         )
         for name in raw.columns
     ])
-    df = df.withColumn("flight_date", F.col("FlightDate").try_cast("date"))
+    df = df.withColumn("flight_date", try_cast("FlightDate", "date"))             # FIX 1
     day = F.col("flight_date")
     month = F.month(day)
     weekday = F.dayofweek(day)
     cancelled, diverted = F.col("Cancelled"), F.col("Diverted")
     completed = (cancelled == 0) & (diverted == 0)
-    clock = F.col("CRSDepTime")
-    hours, minutes = F.floor(clock / 100), clock % 100
-    departure_minutes = F.when(
-        clock.between(0, 2359) & minutes.between(0, 59), hours * 60 + minutes
-    ).when(clock == 2400, 1440)
+    departure_minutes = clock_minutes("CRSDepTime")
     minute = F.expr("INTERVAL 1 MINUTE")
     scheduled_departure = day.cast("timestamp_ntz") + departure_minutes.cast("long") * minute
-    elapsed = F.col("CRSElapsedTime")
-    scheduled_arrival = F.when(
-        elapsed >= 0, scheduled_departure + elapsed.try_cast("long") * minute
-    )
+
+    arrival_minutes = clock_minutes("CRSArrTime")
+    elapsed = F.coalesce(F.col("CRSElapsedTime"), F.lit(0))
+    days_later = F.round((departure_minutes + elapsed - arrival_minutes) / 1440).cast("int")
+    scheduled_arrival = (F.date_add(day, days_later).cast("timestamp_ntz")
+                         + arrival_minutes.cast("long") * minute)
+
     season = (
         F.when(month.isin(12, 1, 2), "winter")
         .when(month.isin(3, 4, 5), "spring")
@@ -60,11 +75,11 @@ def transform(raw):
         "is_completed": completed,
         "is_departure_delayed_15": F.when(completed, F.col("DepDelayMinutes") >= 15),
         "is_arrival_delayed_15": F.when(completed, F.col("ArrDelayMinutes") >= 15),
-        "scheduled_departure_hour": F.floor(departure_minutes / 60).cast("int"),
+        "scheduled_departure_hour": F.hour(scheduled_departure),
         "scheduled_departure_ts": scheduled_departure,
         "scheduled_arrival_ts": scheduled_arrival,
-        "actual_departure_local_ts": scheduled_departure + F.col("DepDelay").try_cast("long") * minute,
-        "actual_arrival_local_ts": scheduled_arrival + F.col("ArrDelay").try_cast("long") * minute,
+        "actual_departure_local_ts": scheduled_departure + try_cast("DepDelay", "long") * minute,  # FIX 1
+        "actual_arrival_local_ts": scheduled_arrival + try_cast("ArrDelay", "long") * minute,      # FIX 1
     })
 
 
@@ -79,7 +94,6 @@ def main():
 
     spark = SparkSession.builder.appName("CMPT732-Flight-ETL").getOrCreate()
     try:
-        # BTS CSVs have an empty trailing header that Spark names automatically.
         raw = spark.read.option("header", True).csv(s3a_path(args.input))
         clean = transform(raw)
         output = s3a_path(args.output)
