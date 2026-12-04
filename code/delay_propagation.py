@@ -18,7 +18,7 @@ def main(inputs, output):
     df = df.toDF(*[c.strip() for c in df.columns])
     df = df.select(
         'Tail_Number', 'Origin', 'Dest',
-        functions.to_date(functions.col('FlightDate').cast('string'), 'yyyy/M/d').alias('FlightDate'),
+        functions.regexp_replace(functions.col('FlightDate').cast('string'), '/', '-').cast('date').alias('FlightDate'),
         functions.col('CRSDepTime').cast('int').alias('CRSDepTime'),
         functions.col('CRSArrTime').cast('int').alias('CRSArrTime'),
         functions.col('DepDelayMinutes').cast('double').alias('DepDelayMinutes'),
