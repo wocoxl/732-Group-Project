@@ -20,7 +20,7 @@ AIRPORT_NETWORKS = {
     "SPN": "MP__ASOS", "PPG": "AS_ASOS",
 }
 STATION_ALIASES = {
-    "AZA": "IWA", "CLD": "CRQ", "FCA": "GPI", "GUF": "JKA",
+    "AZA": "IWA", "BKG": "BBG", "CLD": "CRQ", "FCA": "GPI", "GUF": "JKA",
     "HHH": "HXD", "MQT": "SAW", "PBI": "DJT", "SCE": "UNV", "USA": "JQF",
 }
 WEATHER_SCHEMA = "date date, airport string, temperature_f double, precipitation_in double"
