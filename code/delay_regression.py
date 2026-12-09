@@ -7,6 +7,8 @@ from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.feature import StringIndexer, OneHotEncoder, SQLTransformer, VectorAssembler
 from pyspark.ml.regression import LinearRegression
 
+from result_tables import read_result
+
 GAP_EDGES = [0.5, 1, 1.5, 2, 3, 5]   # 计划间隔（小时）分 7 档：<0.5, 0.5-1, ..., 3-5, >=5
 N_GAP = len(GAP_EDGES) + 1
 CAP = 600                            # 前一班延误超过 600 分钟按 600 算，避免极端值主导
@@ -211,7 +213,7 @@ def main(args):
     # Q3 的 p×f：只适用于到达延误，且只能评估“已经知道延误原因”的航班
     has_pf = args.target == 'arr_delay_next' and args.q3_global
     if has_pf:
-        g = spark.read.csv(args.q3_global, header=True, inferSchema=True).first()
+        g = read_result(spark, args.q3_global).first()
         has = lambda c: functions.col(c) > 0
         num = sum(functions.when(has(c), functions.lit(g['p_' + c] * g['f_' + c])).otherwise(0.0) for c in CAUSES)
         den = sum(functions.when(has(c), functions.lit(g['p_' + c])).otherwise(0.0) for c in CAUSES)
@@ -250,7 +252,7 @@ if __name__ == '__main__':
     parser.add_argument('--weather', required=True, help='机场天气 parquet')
     parser.add_argument('--output', required=True)
     parser.add_argument('--target', choices=['dep_delay', 'arr_delay_next'], default='dep_delay')
-    parser.add_argument('--q3-global', help='Optional Q3 baseline built from 2021–2024 only')
+    parser.add_argument('--q3-global', help='Optional Q3 baseline Parquet or legacy CSV, built from 2021–2024 only')
     parser.add_argument('--drop-2021h1', action='store_true', help='训练集去掉 2021 年 1-6 月')
     parser.add_argument('--sample', type=float, default=1.0, help='训练集抽样比例')
     parser.add_argument('--reg-params', type=float, nargs='+', default=[0.0, 0.1, 1.0],

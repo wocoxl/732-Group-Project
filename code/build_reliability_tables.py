@@ -4,6 +4,8 @@ import argparse
 
 from pyspark.sql import SparkSession, functions as F
 
+from result_tables import read_result
+
 
 RATE_COUNTS = {
     "on_time_pct": "on_time_count",
@@ -44,7 +46,7 @@ def total(monthly, entity):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="Reliability output root")
+    parser.add_argument("--input", required=True, help="Reliability output root (Parquet or legacy CSV)")
     parser.add_argument("--output", required=True, help="Directory for the four Parquet tables")
     args = parser.parse_args()
     spark = SparkSession.builder.appName("Reliability Tables 2021–2025").getOrCreate()
@@ -52,7 +54,7 @@ def main():
         monthly = {}
         for entity in ("airline", "airport", "route"):
             monthly[entity] = (
-                spark.read.parquet(f"{args.input.rstrip('/')}/monthly/{entity}")
+                read_result(spark, f"{args.input.rstrip('/')}/monthly/{entity}")
                 .filter(F.col("year").between(2021, 2025))
                 .withColumnRenamed("entity_id", entity)
             )

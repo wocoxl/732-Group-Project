@@ -111,7 +111,7 @@ def main(inputs, output):
         summary = (turn.join(short, key, 'left')
                    .withColumn('eligible', functions.coalesce(functions.col('n_short') >= MIN_N, functions.lit(False)))
                    .orderBy(functions.desc_nulls_last('delay_factor_short')))
-        write_csv(summary, output + '/by_' + name)
+        summary.write.parquet(output + '/by_' + name, mode='overwrite')
 
 
 if __name__ == '__main__':

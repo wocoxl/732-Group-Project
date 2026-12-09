@@ -5,6 +5,8 @@ import pandas as pd
 from pyspark import StorageLevel
 from pyspark.sql import SparkSession, functions
 
+from result_tables import read_result
+
 MIN_FLIGHTS = 1000   # 全组统一门槛
 MAX_UNKNOWN = 0.01   # Q2 结果未知的航班占比上限
 MIN_WET = 100        # 大雨天航班少于这个数，不算天气敏感度
@@ -27,12 +29,8 @@ LEVELS = {
 }
 
 
-def read_csv(path):
-    return spark.read.csv(path, header=True, inferSchema=True)
-
-
 def q1_table(q1_dir, name, key):
-    return (read_csv(q1_dir + '/' + name)
+    return (read_result(spark, q1_dir + '/' + name)
             .filter(functions.col('eligible').cast('boolean'))
             .select(functions.col(key).alias('key'), *Q1_COLS))
 
@@ -40,8 +38,7 @@ def q1_table(q1_dir, name, key):
 def q2_table(q2_dir, name, fmt):
     """把 Q2 的月度 count 加总成全期，再重新算比例"""
     counts = ['flight_count', 'on_time_count', 'cancelled_count', 'diverted_count', 'unknown_outcome_count']
-    df = (spark.read.format(fmt).option('header', True).option('inferSchema', True)
-          .load(q2_dir + '/monthly/' + name)
+    df = (read_result(spark, q2_dir + '/monthly/' + name, fmt)
           .groupBy('entity_id')
           .agg(*[functions.sum(functions.col(c).cast('long')).alias(c) for c in counts]))
     for pct, c in [('on_time_pct', 'on_time_count'), ('cancellation_pct', 'cancelled_count'),
@@ -53,7 +50,7 @@ def q2_table(q2_dir, name, fmt):
 
 
 def q3_table(q3_dir, name, key):
-    return (read_csv(q3_dir + '/' + name)
+    return (read_result(spark, q3_dir + '/' + name)
             .filter(functions.col('n_flights') >= MIN_FLIGHTS)
             .select(functions.col(key).alias('key'),
                     functions.log(functions.col('n_flights')).alias('log_n'), *Q3_COLS))
@@ -156,7 +153,9 @@ def main(args):
         print(level, 'entities:', len(pdf))
 
         # 合并后的宽表（画散点图用）
-        write_pandas(pdf, args.output + '/' + level + '/merged')
+        spark.createDataFrame(pdf).write.parquet(
+            args.output + '/' + level + '/merged', mode='overwrite'
+        )
 
         # 全部变量的 Spearman 矩阵
         matrix = pdf[cols + ['log_n']].corr(method='spearman').reset_index().rename(columns={'index': 'variable'})
@@ -176,7 +175,7 @@ if __name__ == '__main__':
     parser.add_argument('--flights', required=True, help='curated 航班 parquet')
     parser.add_argument('--weather', required=True, help='retrieve_airport_weather.py 输出的天气 parquet')
     parser.add_argument('--output', required=True)
-    parser.add_argument('--q2-format', choices=['parquet', 'csv'], default='parquet')
+    parser.add_argument('--q2-format', choices=['auto', 'parquet', 'csv'], default='auto')
     args = parser.parse_args()
 
     spark = SparkSession.builder.appName('correlation between results').getOrCreate()

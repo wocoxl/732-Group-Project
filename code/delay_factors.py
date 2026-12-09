@@ -89,11 +89,16 @@ def main(flights_path, weather_path, output):
 
     glob = metrics(df.withColumn('scope', F.lit('ALL')), 'scope')
     g = glob.first().asDict()
-    write(glob, output + '/global')
+    glob.write.parquet(output + '/global', mode='overwrite')
 
     for key in ['airline', 'Origin', 'route', 'Origin_precip', 'Origin_temp', 'Origin_snow',
                 'Dest_precip', 'Dest_temp', 'Dest_snow']:
-        write(metrics(df, key, g).orderBy(F.desc('P_delay')), output + '/by_' + key)
+        table = metrics(df, key, g).orderBy(F.desc('P_delay'))
+        path = output + '/by_' + key
+        if key in ('airline', 'Origin', 'route'):
+            table.write.parquet(path, mode='overwrite')
+        else:
+            write(table, path)
 
     combos, stats = validate(df, g)
     write(combos, output + '/combinations')
