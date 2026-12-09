@@ -2,7 +2,7 @@
 
 import argparse
 
-from pyspark.sql import SparkSession, functions as F
+from pyspark.sql import Observation, SparkSession, functions as F
 
 from clean_flights import (
     DOUBLE_FIELDS, FLAG_FIELDS, INTEGER_FIELDS, REQUIRED_FIELDS,
@@ -95,17 +95,20 @@ def main():
     spark = SparkSession.builder.appName("CMPT732-Flight-ETL").getOrCreate()
     try:
         raw = spark.read.option("header", True).csv(s3a_path(args.input))
-        clean = transform(raw)
         output = s3a_path(args.output)
+        existing_rows = 0
         if args.validate_counts:
-            expected = raw.count()
+            input_counts = Observation("input_counts")
+            raw = raw.observe(input_counts, F.count(F.lit(1)).alias("rows"))
             if args.mode == "append":
                 jvm = spark.sparkContext._jvm
                 path = jvm.org.apache.hadoop.fs.Path(output)
                 if path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration()).exists(path):
-                    expected += spark.read.parquet(output).count()
+                    existing_rows = spark.read.parquet(output).count()
+        clean = transform(raw)
         clean.write.mode(args.mode).partitionBy("year", "month").parquet(output)
         if args.validate_counts:
+            expected = existing_rows + input_counts.get["rows"]
             actual = spark.read.parquet(output).count()
             if actual != expected:
                 raise RuntimeError(f"Expected {expected} output rows, found {actual}")
