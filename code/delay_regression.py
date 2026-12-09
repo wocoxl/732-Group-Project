@@ -176,13 +176,25 @@ def main(args):
     pairs = spark.read.parquet(args.pairs)
     weather = spark.read.parquet(args.weather)
     df = prepare(pairs, weather, args.target).withColumn('cv_year', functions.year('FlightDate'))
-    df = df.filter(functions.col('cv_year').isin(*VALIDATION_YEARS, TEST_YEAR))
-    observed = {row.cv_year for row in df.select('cv_year').distinct().collect()}
-    missing = set((*VALIDATION_YEARS, TEST_YEAR)) - observed
-    if missing:
-        raise ValueError(f'Missing eligible flight pairs for years: {sorted(missing)}')
-    development = df.filter(functions.col('cv_year').isin(*VALIDATION_YEARS))
+    # Share the weather joins and row-level features without taking heap from model fitting.
+    development = df.filter(functions.col('cv_year').isin(*VALIDATION_YEARS)).persist(
+        StorageLevel.DISK_ONLY
+    )
     test = df.filter(functions.col('cv_year') == TEST_YEAR)
+    try:
+        # This first action also materializes the development data for the folds.
+        observed = {row.cv_year for row in development.select('cv_year').distinct().collect()}
+        if not test.isEmpty():
+            observed.add(TEST_YEAR)
+        missing = set((*VALIDATION_YEARS, TEST_YEAR)) - observed
+        if missing:
+            raise ValueError(f'Missing eligible flight pairs for years: {sorted(missing)}')
+        train_and_evaluate(development, test, args)
+    finally:
+        development.unpersist()
+
+
+def train_and_evaluate(development, test, args):
     reg_param = select_regularization(development, args)
     train = training_rows(development, args)
     featurizer = fit_featurizer(train, args.target)
@@ -244,6 +256,7 @@ def main(args):
                    functions.avg(functions.abs(functions.col('label') - functions.col('pred_q1'))).alias('mae_q1'))
               .orderBy('gap_cat'))
     write_csv(by_gap, args.output + '/metrics_by_gap')
+    pred.unpersist()
 
 
 if __name__ == '__main__':
