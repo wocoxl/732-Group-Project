@@ -1,0 +1,4 @@
+reg_param,mean_validation_mae,selected
+0.0,10.935671989411587,true
+0.1,10.94163863034684,false
+1.0,10.994711566899138,false

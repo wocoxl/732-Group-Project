@@ -1,8 +1,10 @@
 import argparse
+import math
+from statistics import mean
 from pyspark import StorageLevel
 from pyspark.sql import SparkSession, functions
-from pyspark.ml import Pipeline
-from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
+from pyspark.ml import Pipeline, PipelineModel
+from pyspark.ml.feature import StringIndexer, OneHotEncoder, SQLTransformer, VectorAssembler
 from pyspark.ml.regression import LinearRegression
 
 GAP_EDGES = [0.5, 1, 1.5, 2, 3, 5]   # 计划间隔（小时）分 7 档：<0.5, 0.5-1, ..., 3-5, >=5
@@ -10,6 +12,8 @@ N_GAP = len(GAP_EDGES) + 1
 CAP = 600                            # 前一班延误超过 600 分钟按 600 算，避免极端值主导
 TOP_AIRPORTS = 50                    # 航班最多的 50 个机场单独建模，其余合并成 OTHER
 CAUSES = ['CarrierDelay', 'WeatherDelay', 'NASDelay', 'SecurityDelay', 'LateAircraftDelay']
+VALIDATION_YEARS = (2021, 2022, 2023, 2024)
+TEST_YEAR = 2025
 
 
 def bucket(c, edges, labels):
@@ -65,7 +69,7 @@ def evaluate(df, pred, name, subset):
          .agg(functions.count('*').alias('n'),
               functions.avg(functions.abs(err)).alias('mae'),
               functions.sqrt(functions.avg(err ** 2)).alias('rmse'),
-              (1 - functions.avg(err ** 2) / functions.var_pop('label')).alias('r2'))
+              (1 - functions.try_divide(functions.avg(err ** 2), functions.var_pop('label'))).alias('r2'))
          .first())
     return (name, subset, r['n'], r['mae'], r['rmse'], r['r2'])
 
@@ -74,44 +78,118 @@ def write_csv(df, path):
     df.coalesce(1).write.csv(path, header=True, mode='overwrite')
 
 
-def main(args):
-    pairs = spark.read.parquet(args.pairs)
-    weather = spark.read.parquet(args.weather)
-    df = prepare(pairs, weather, args.target)
-
-    # 1. 按时间切：最后 12 个月做测试
-    max_date = df.agg(functions.max('FlightDate')).first()[0]
-    is_test = functions.col('FlightDate') > functions.add_months(functions.lit(max_date), -12)
-    train, test = df.filter(~is_test), df.filter(is_test)
+def training_rows(train, args):
     if args.drop_2021h1:
         train = train.filter(~((functions.col('year') == 2021) & (functions.col('month') <= 6)))
     if args.sample < 1:
         train = train.sample(fraction=args.sample, seed=732)
+    return train
 
+
+def fit_featurizer(train, target):
     top = [r['Origin'] for r in train.groupBy('Origin').count()
-           .orderBy(functions.desc('count')).limit(TOP_AIRPORTS).collect()]
-    origin_top = functions.when(functions.col('Origin').isin(top), functions.col('Origin')).otherwise('OTHER')
-    train = train.withColumn('origin_top', origin_top)
-    test = test.withColumn('origin_top', origin_top)
+           .orderBy(functions.desc('count'), 'Origin').limit(TOP_AIRPORTS).collect()]
+    airports = ', '.join(f"CAST(unhex('{airport.encode().hex()}') AS STRING)" for airport in top if airport is not None)
+    condition = f'Origin IN ({airports})' if airports else 'FALSE'
+    origin_feature = SQLTransformer(
+        statement=f"SELECT *, CASE WHEN {condition} THEN Origin ELSE 'OTHER' END AS origin_top FROM __THIS__"
+    )
 
     # 2. 特征
     cats = ['airline', 'origin_top', 'dep_hour_s', 'month_s', 'day_of_week_s', 'gap_cat_s',
             'Origin_precip', 'Origin_temp', 'Origin_snow']
-    if args.target == 'arr_delay_next':
+    if target == 'arr_delay_next':
         cats += ['Dest_precip', 'Dest_temp', 'Dest_snow']
     nums = ['excess'] + ['arr_delay_g%d' % k for k in range(N_GAP)]
     idx = [c + '_idx' for c in cats]
     ohe = [c + '_ohe' for c in cats]
     featurizer = Pipeline(stages=[
+        origin_feature,
         StringIndexer(inputCols=cats, outputCols=idx, handleInvalid='keep', stringOrderType='frequencyDesc'),
         OneHotEncoder(inputCols=idx, outputCols=ohe, handleInvalid='keep'),
         VectorAssembler(inputCols=nums + ohe, outputCol='features'),
     ]).fit(train)
-    train_f = featurizer.transform(train).persist(StorageLevel.MEMORY_AND_DISK)
+    return featurizer
+
+
+def fit_regression(train, reg_param):
+    return LinearRegression(
+        featuresCol='features', labelCol='label', solver='normal', regParam=reg_param
+    ).fit(train)
+
+
+def with_baselines(train, evaluation):
+    train_mean = train.agg(functions.avg('label')).first()[0]
+    per_gap = train.groupBy('gap_bin').agg(
+        functions.expr('try_divide(covar_samp(arr_delay, label), var_samp(arr_delay))').alias('b'),
+        functions.avg('arr_delay').alias('mx'), functions.avg('label').alias('my'),
+    )
+    return (evaluation.join(functions.broadcast(per_gap), 'gap_bin', 'left')
+            .withColumn('pred_mean', functions.lit(train_mean))
+            .withColumn('pred_q1', functions.coalesce(
+                functions.col('my') + functions.col('b') * (functions.col('arr_delay') - functions.col('mx')),
+                functions.lit(train_mean))))
+
+
+def select_regularization(development, args):
+    rows = []
+    for year in VALIDATION_YEARS:
+        print(f'Validating on {year}', flush=True)
+        fold_train = training_rows(development.filter(functions.col('cv_year') != year), args)
+        validation = development.filter(functions.col('cv_year') == year)
+        baselines = with_baselines(fold_train, validation)
+        featurizer = fit_featurizer(fold_train, args.target)
+        train_f = featurizer.transform(fold_train).select('features', 'label').persist(StorageLevel.MEMORY_AND_DISK)
+        validation_f = featurizer.transform(baselines).select('features', 'label', 'pred_q1', 'pred_mean').persist(
+            StorageLevel.MEMORY_AND_DISK
+        )
+        try:
+            for prediction, name in [('pred_q1', 'q1_per_gap_bin'), ('pred_mean', 'train_mean')]:
+                rows.append((year, None, *evaluate(validation_f, prediction, name, 'all')))
+            for reg_param in args.reg_params:
+                prediction = fit_regression(train_f, reg_param).transform(validation_f)
+                rows.append((year, reg_param, *evaluate(prediction, 'prediction', 'regression', 'all')))
+        finally:
+            train_f.unpersist()
+            validation_f.unpersist()
+
+    scores = {
+        reg_param: mean(row[5] for row in rows if row[1] == reg_param)
+        for reg_param in args.reg_params
+    }
+    selected = min(scores, key=lambda reg_param: (scores[reg_param], -reg_param))
+    write_csv(spark.createDataFrame(
+        rows, 'validation_year int, reg_param double, model string, subset string, n long, '
+        'mae double, rmse double, r2 double',
+    ).orderBy('validation_year', 'model', 'reg_param'), args.output + '/validation_folds')
+    summaries = [(param, mae, param == selected) for param, mae in scores.items()]
+    write_csv(spark.createDataFrame(
+        summaries, 'reg_param double, mean_validation_mae double, selected boolean',
+    ).orderBy('mean_validation_mae', functions.desc('reg_param')), args.output + '/validation_summary')
+    print(f'Selected regParam={selected} with mean validation MAE={scores[selected]:.4f}', flush=True)
+    return selected
+
+
+def main(args):
+    pairs = spark.read.parquet(args.pairs)
+    weather = spark.read.parquet(args.weather)
+    df = prepare(pairs, weather, args.target).withColumn('cv_year', functions.year('FlightDate'))
+    df = df.filter(functions.col('cv_year').isin(*VALIDATION_YEARS, TEST_YEAR))
+    observed = {row.cv_year for row in df.select('cv_year').distinct().collect()}
+    missing = set((*VALIDATION_YEARS, TEST_YEAR)) - observed
+    if missing:
+        raise ValueError(f'Missing eligible flight pairs for years: {sorted(missing)}')
+    development = df.filter(functions.col('cv_year').isin(*VALIDATION_YEARS))
+    test = df.filter(functions.col('cv_year') == TEST_YEAR)
+    reg_param = select_regularization(development, args)
+    train = training_rows(development, args)
+    featurizer = fit_featurizer(train, args.target)
+    train_f = featurizer.transform(train).select('features', 'label').persist(StorageLevel.MEMORY_AND_DISK)
     test_f = featurizer.transform(test)
 
     # 3. 线性回归（normal 求解器会给出标准误和 p 值）
-    model = LinearRegression(featuresCol='features', labelCol='label', solver='normal', regParam=0.0).fit(train_f)
+    model = fit_regression(train_f, reg_param)
+    PipelineModel(stages=[*featurizer.stages, model]).write().overwrite().save(args.output + '/best_model')
 
     attrs = train_f.schema['features'].metadata['ml_attr']['attrs']
     names = [a['name'] for a in sorted([a for g in attrs.values() for a in g], key=lambda a: a['idx'])]
@@ -125,18 +203,10 @@ def main(args):
     write_csv(spark.createDataFrame(coefs, 'feature string, coef double, std_err double, t double, p double'),
               args.output + '/coefficients')
     print('train r2 =', s.r2, ' n =', s.numInstances)
+    train_f.unpersist()
 
     # 4. 基线：训练集均值；Q1 做法（每个 gap_bin 一条直线）
-    train_mean = train.agg(functions.avg('label')).first()[0]
-    q1 = (train.groupBy('gap_bin')
-          .agg((functions.covar_samp('arr_delay', 'label') / functions.var_samp('arr_delay')).alias('b'),
-               functions.avg('arr_delay').alias('mx'), functions.avg('label').alias('my')))
-    pred = (model.transform(test_f)
-            .join(functions.broadcast(q1), 'gap_bin', 'left')
-            .withColumn('pred_mean', functions.lit(train_mean))
-            .withColumn('pred_q1', functions.coalesce(
-                functions.col('my') + functions.col('b') * (functions.col('arr_delay') - functions.col('mx')),
-                functions.lit(train_mean))))
+    pred = with_baselines(train, model.transform(test_f))
 
     # Q3 的 p×f：只适用于到达延误，且只能评估“已经知道延误原因”的航班
     has_pf = args.target == 'arr_delay_next' and args.q3_global
@@ -180,10 +250,17 @@ if __name__ == '__main__':
     parser.add_argument('--weather', required=True, help='机场天气 parquet')
     parser.add_argument('--output', required=True)
     parser.add_argument('--target', choices=['dep_delay', 'arr_delay_next'], default='dep_delay')
-    parser.add_argument('--q3-global', help='Q3 的 global 输出目录，target=arr_delay_next 时用来算 p×f 基线')
+    parser.add_argument('--q3-global', help='Optional Q3 baseline built from 2021–2024 only')
     parser.add_argument('--drop-2021h1', action='store_true', help='训练集去掉 2021 年 1-6 月')
     parser.add_argument('--sample', type=float, default=1.0, help='训练集抽样比例')
+    parser.add_argument('--reg-params', type=float, nargs='+', default=[0.0, 0.1, 1.0],
+                        help='L2 regularization strengths to compare by mean validation MAE')
     args = parser.parse_args()
+    if not 0 < args.sample <= 1:
+        parser.error('--sample must be in (0, 1]')
+    if any(not math.isfinite(value) or value < 0 for value in args.reg_params):
+        parser.error('--reg-params values must be finite and nonnegative')
+    args.reg_params = sorted(set(args.reg_params))
 
     spark = SparkSession.builder.appName('delay regression').getOrCreate()
     assert spark.version >= '3.0'
