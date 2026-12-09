@@ -93,12 +93,13 @@ def summarize(flights, period, min_flights=100):
         & (F.col("unknown_outcome_count") == 0)
         & (F.col("unknown_cancellation_count") == 0)
         & (F.col("unknown_diversion_count") == 0))
-    eligible = result.filter("rank_eligible")
-    window = Window.partitionBy(*period_keys, "entity_type").orderBy(F.desc("on_time_pct"))
-    ranks = eligible.withColumn("reliability_rank", F.dense_rank().over(window)).select(
-        *period_keys, "entity_type", "entity_id", "reliability_rank"
+    window = Window.partitionBy(*period_keys, "entity_type").orderBy(
+        F.desc("rank_eligible"), F.desc("on_time_pct")
     )
-    return result.join(ranks, period_keys + ["entity_type", "entity_id"], "left")
+    return result.withColumn(
+        "reliability_rank",
+        F.when(F.col("rank_eligible"), F.dense_rank().over(window)),
+    )
 
 def s3a_path(path):
     return "s3a://" + path[len("s3://"):] if path.startswith("s3://") else path
