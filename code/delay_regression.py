@@ -65,15 +65,27 @@ def prepare(pairs, weather, target):
     return df
 
 
-def evaluate(df, pred, name, subset):
-    err = functions.col('label') - functions.col(pred)
-    r = (df.filter(functions.col(pred).isNotNull())
-         .agg(functions.count('*').alias('n'),
-              functions.avg(functions.abs(err)).alias('mae'),
-              functions.sqrt(functions.avg(err ** 2)).alias('rmse'),
-              (1 - functions.try_divide(functions.avg(err ** 2), functions.var_pop('label'))).alias('r2'))
-         .first())
-    return (name, subset, r['n'], r['mae'], r['rmse'], r['r2'])
+def evaluate_predictions(df, comparisons):
+    aggregates = []
+    for index, (prediction, _, _, subset_filter) in enumerate(comparisons):
+        include = functions.col(prediction).isNotNull()
+        if subset_filter is not None:
+            include = include & subset_filter
+        label = functions.col('label')
+        error = functions.when(include, label - functions.col(prediction))
+        mse = functions.avg(error ** 2)
+        variance = functions.var_pop(functions.when(include, label))
+        aggregates.append(functions.struct(
+            functions.count(functions.when(include, 1)).alias('n'),
+            functions.avg(functions.abs(error)).alias('mae'),
+            functions.sqrt(mse).alias('rmse'),
+            (1 - functions.try_divide(mse, variance)).alias('r2'),
+        ).alias(f'metrics_{index}'))
+    metrics = df.agg(*aggregates).first()
+    return [
+        (name, subset, *metrics[index])
+        for index, (_, name, subset, _) in enumerate(comparisons)
+    ]
 
 
 def write_csv(df, path):
@@ -146,11 +158,15 @@ def select_regularization(development, args):
             StorageLevel.MEMORY_AND_DISK
         )
         try:
-            for prediction, name in [('pred_q1', 'q1_per_gap_bin'), ('pred_mean', 'train_mean')]:
-                rows.append((year, None, *evaluate(validation_f, prediction, name, 'all')))
+            baseline_metrics = evaluate_predictions(validation_f, [
+                ('pred_q1', 'q1_per_gap_bin', 'all', None),
+                ('pred_mean', 'train_mean', 'all', None),
+            ])
+            rows.extend((year, None, *metrics) for metrics in baseline_metrics)
             for reg_param in args.reg_params:
                 prediction = fit_regression(train_f, reg_param).transform(validation_f)
-                rows.append((year, reg_param, *evaluate(prediction, 'prediction', 'regression', 'all')))
+                metrics, = evaluate_predictions(prediction, [('prediction', 'regression', 'all', None)])
+                rows.append((year, reg_param, *metrics))
         finally:
             train_f.unpersist()
             validation_f.unpersist()
@@ -236,13 +252,18 @@ def train_and_evaluate(development, test, args):
     pred = pred.persist(StorageLevel.MEMORY_AND_DISK)
 
     # 5. 评估
-    rows = [evaluate(pred, 'prediction', 'regression', 'all'),
-            evaluate(pred, 'pred_mean', 'train_mean', 'all'),
-            evaluate(pred, 'pred_q1', 'q1_per_gap_bin', 'all')]
+    comparisons = [
+        ('prediction', 'regression', 'all', None),
+        ('pred_mean', 'train_mean', 'all', None),
+        ('pred_q1', 'q1_per_gap_bin', 'all', None),
+    ]
     if has_pf:
-        sub = pred.filter(functions.col('pred_pf').isNotNull())
-        rows += [evaluate(sub, 'prediction', 'regression', 'delayed_with_causes'),
-                 evaluate(sub, 'pred_pf', 'q3_p_times_f', 'delayed_with_causes')]
+        delayed = functions.col('pred_pf').isNotNull()
+        comparisons += [
+            ('prediction', 'regression', 'delayed_with_causes', delayed),
+            ('pred_pf', 'q3_p_times_f', 'delayed_with_causes', delayed),
+        ]
+    rows = evaluate_predictions(pred, comparisons)
     metrics = spark.createDataFrame(rows, 'model string, subset string, n long, mae double, rmse double, r2 double')
     write_csv(metrics, args.output + '/metrics')
     metrics.show(truncate=False)
