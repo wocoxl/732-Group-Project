@@ -28,7 +28,7 @@ def factor(df, keys):
             .withColumn('r2', functions.col('r') ** 2))
 
 
-def build_pairs(df):
+def build_pairs(df, retain_unmatched=False):
     df = df.toDF(*[c.strip() for c in df.columns])
     flights = (df.select(
                    'Tail_Number', 'Origin', 'Dest',
@@ -37,24 +37,43 @@ def build_pairs(df):
                    to_min('CRSDepTime').alias('dep_min'),
                    to_min('CRSArrTime').alias('arr_min'),
                    *[functions.col(c).cast('double').alias(c) for c in DOUBLES])
-               .filter((functions.col('Cancelled') == 0) & functions.col('Tail_Number').isNotNull()))
+               .filter(functions.col('Cancelled') == 0))
 
-    w = Window.partitionBy('Tail_Number').orderBy('FlightDate', 'dep_min')
+    tail = functions.col('Tail_Number')
+    aircraft_keys = [tail]
+    if retain_unmatched:
+        # An unknown tail must never be linked to another flight with an unknown tail.
+        aircraft_keys.append(functions.when(tail.isNull(), functions.monotonically_increasing_id()))
+    else:
+        flights = flights.filter(tail.isNotNull())
+    w = Window.partitionBy(*aircraft_keys).orderBy('FlightDate', 'dep_min')
     days = functions.datediff(functions.col('FlightDate'), functions.col('prev_date'))       # 0 = 同一天，1 = 第二天
     dep_t = days * 1440 + functions.col('dep_min')
     prev_arr_t = (functions.col('prev_arr_min')
                   + functions.when(functions.col('prev_arr_min') < functions.col('prev_dep_min'), 1440).otherwise(0))  
 
-    return (flights
+    linked = (flights
             .withColumn('prev_date', functions.lag('FlightDate').over(w))
             .withColumn('prev_dest', functions.lag('Dest').over(w))
             .withColumn('prev_dep_min', functions.lag('dep_min').over(w))
             .withColumn('prev_arr_min', functions.lag('arr_min').over(w))
             .withColumn('arr_delay', functions.lag('ArrDelayMinutes').over(w))
-            .filter(functions.col('prev_dest') == functions.col('Origin'))
-            .withColumn('gap', (dep_t - prev_arr_t) / 60)
-            .filter((functions.col('gap') >= 0) & (functions.col('gap') < MAX_GAP_HOUR) & functions.col('arr_delay').isNotNull())
-            .select('Tail_Number', 'FlightDate',
+            .withColumn('gap', (dep_t - prev_arr_t) / 60))
+    valid_gap = (
+        (functions.col('prev_dest') == functions.col('Origin'))
+        & (functions.col('gap') >= 0)
+        & (functions.col('gap') < MAX_GAP_HOUR)
+    )
+    if retain_unmatched:
+        linked = linked.withColumns({
+            'gap': functions.when(valid_gap, functions.col('gap')),
+            'arr_delay': functions.coalesce(
+                functions.when(valid_gap, functions.col('arr_delay')), functions.lit(0.0)
+            ),
+        })
+    else:
+        linked = linked.filter(valid_gap & functions.col('arr_delay').isNotNull())
+    return linked.select('Tail_Number', 'FlightDate',
                     functions.year('FlightDate').alias('year'),
                     functions.month('FlightDate').alias('month'),
                     functions.dayofweek('FlightDate').alias('day_of_week'),
@@ -66,7 +85,7 @@ def build_pairs(df):
                     functions.col('DepDelayMinutes').alias('dep_delay'),          # 这一班起飞延误
                     functions.col('DepDelay').alias('dep_delay_signed'),
                     functions.col('ArrDelayMinutes').alias('arr_delay_next'),     # 这一班到达延误
-                    'Diverted', *CAUSES))                                         # 原因列只用于基线，不能当特征
+                    'Diverted', *CAUSES)                                          # 原因列只用于基线，不能当特征
 
 
 def write_csv(df, path):
